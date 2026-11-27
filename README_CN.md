@@ -95,7 +95,64 @@ out.write(frame0)  # 0拷贝接口，传入dmabuffer结构体，图片格式在f
 
 ### 图像合成
 
-（TBD）
+`SurfaceComposer` 是**离屏**（OpenGL ES）合成器 —— 合成到 FBO 再从 DMA-BUF
+读回 numpy，**不需要显示框架**（无 X11 / 无 Wayland / 无窗口系统）。
+
+```python
+import numpy as np, wdnav
+
+comp = wdnav.SurfaceComposer(640, 480, min_interval=0.0)
+bg = comp.create_surface(0, 0, 640, 480, zpos=0, fmt="BGR888")
+bg.latest_ndarray[:] = bgr_frame          # (480, 640, 3) BGR
+bg.post()
+comp.flush(timeout=5)                     # 等这一轮合成结束
+frame = comp.read(timeout=5)              # (480, 640, 3) BGR
+comp.close()
+```
+
+**格式**（决定 CPU 缓冲的通道数）：
+
+| fmt | 缓冲形状 | 说明 |
+| --- | --- | --- |
+| `"NV12"` | — | 硬件解码 DMA-BUF 直通（`post_fd`），零拷贝 |
+| `"BGR888"` | `(h, w, 3)` | CPU BGR 缓冲，不透明 |
+| `"BGRA888"` | `(h, w, 4)` | 第 4 通道是 alpha，配合混合做**羽化叠加** |
+
+**缩放贴图**：源尺寸 ≠ 目标矩形时，GPU 负责把纹理缩放贴进目标矩形
+（CPU 侧只上传小图，省掉一次全尺寸重采样）。
+
+```python
+fg = comp.create_surface(100, 60, 200, 150, zpos=1, fmt="BGRA888",
+                         src_w=64, src_h=48, filter="catmull")
+fg.latest_ndarray[:, :, 0:3] = small_bgr  # (48, 64, 3)
+fg.latest_ndarray[:, :, 3] = alpha_u8      # (48, 64) 255 = 用前景
+fg.post()
+```
+
+* `filter="bilinear"` —— GL_LINEAR（默认）
+* `filter="catmull"` —— 16 抽头 Catmull-Rom 重建滤波，放大时比 bilinear 锐
+
+**边缘自适应羽化**（`edge_gain` / `edge_alpha`）：贴图和背景来自不同素材时，
+贴图自己的轮廓（发丝/下颌/衣领）和背景的轮廓错位 → 贴图边界出现接缝亮线。
+着色器按贴图的局部梯度调制 alpha，羽化带里的强边缘处让背景透出来。
+`edge_gain` = 梯度归一化增益（1/阈值，0 = 关闭），`edge_alpha` = 压制强度。
+
+**贴图增强**（`sat` / `sharpen` / `sharpen_threshold`）：生成式贴图普遍"发灰、
+发糊"。着色器可以把这两样都补回来：`sat` = 饱和度倍率（1.0 = 不变），
+`sharpen` = 对比度自适应锐化强度（0 = 关闭），`sharpen_threshold` = 锐化的软
+门限（0~1 亮度刻度，越小越锐）。
+
+锐化是**宽域反锐化掩模**（当前像素 − 4×4 邻域均值，均值直接取自 Catmull-Rom
+循环里已经取回来的纹素，**不额外采样**），权重由邻域亮度跨度决定；结果被钳在
+邻域极值之内 → 不过冲、不振铃。整段增强还会随 alpha 羽化带淡出，否则增强后
+的颜色会在蒙版边界留下一圈可见色阶。
+
+⚠️ **回读是设备内存**（Mali 的 DMA-BUF 映射不可缓存，实测 ~280 MB/s）——
+画布越大回读越贵。只合成真正会变的区域，别整幅回读。
+
+⚠️ **单生产者同步贴图**要 `min_interval=0.0` **并且** 用 `flush()`：默认的
+30 Hz 节流是给多生产者对齐用的；不 flush 的话 worker 可能在两次 `post`
+之间跑掉一轮合成，读回来的帧会缺层。
 
 ### 其他详细示例见 samples 目录
 

@@ -153,6 +153,10 @@ typedef int RK_BOOL;
 #define RKM_GL_RGB                         0x1907
 #define RKM_GL_RGBA                        0x1908
 #define RKM_GL_RGBA8                       0x8058
+#define RKM_GL_ONE                         0x0001
+#define RKM_GL_ZERO                        0x0000
+#define RKM_GL_SRC_ALPHA                   0x0302
+#define RKM_GL_ONE_MINUS_SRC_ALPHA         0x0303
 #define RKM_GL_UNSIGNED_BYTE               0x1401
 #define RKM_GL_FLOAT                       0x1406
 #define RKM_GL_PIXEL_PACK_BUFFER           0x88EB
@@ -334,7 +338,25 @@ int rkm_ctx_create(int width, int height,
     c->height = height;
     c->surface = RKM_EGL_NO_SURFACE;
 
-    c->dpy = eglGetDisplay(RKM_EGL_DEFAULT_DISPLAY);
+    /* 先走 GBM 平台（EGL 1.5 的 eglGetPlatformDisplay）。
+     *
+     * 为什么不用 eglGetDisplay(EGL_DEFAULT_DISPLAY)：libmali 是
+     * x11/wayland/gbm 三合一构建，EGL_DEFAULT_DISPLAY 在有显示服务的机器上
+     * 映射到 X11 / Wayland；**没有显示服务的 headless 机器**上
+     * eglInitialize 会直接回 EGL_NOT_INITIALIZED (0x3001)。而
+     * EGL_PLATFORM_GBM_KHR 走 /dev/dri/renderD128 + /dev/mali0，不需要任何
+     * 显示服务 —— 离屏渲染要的正是这个。
+     *
+     * 拿不到 GBM display 时再退回 EGL_DEFAULT_DISPLAY（老行为）。
+     */
+    c->dpy = RKM_EGL_NO_DISPLAY;
+#ifdef EGL_PLATFORM_GBM_KHR
+    c->dpy = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR,
+                                   RKM_EGL_DEFAULT_DISPLAY, NULL);
+#endif
+    if (c->dpy == RKM_EGL_NO_DISPLAY) {
+        c->dpy = eglGetDisplay(RKM_EGL_DEFAULT_DISPLAY);
+    }
     if (c->dpy == RKM_EGL_NO_DISPLAY) {
         set_egl_err(err_buf, err_buf_len, "eglGetDisplay");
         free(c);
@@ -948,6 +970,82 @@ int rkm_texture_upload_rgb(rkm_texture_t *t,
     } else {
         glTexSubImage2D(RKM_GL_TEXTURE_2D, 0, 0, 0, t->width, t->height,
                         RKM_GL_RGB, RKM_GL_UNSIGNED_BYTE, pixels);
+    }
+    return 0;
+}
+
+int rkm_texture_create_rgba(rkm_ctx_t *ctx, int w, int h,
+                            rkm_texture_t **out_tex,
+                            char *err_buf, int err_buf_len) {
+    if (!ctx || !out_tex || w <= 0 || h <= 0) {
+        snprintf_err(err_buf, err_buf_len, "rkm_texture_create_rgba: bad arg");
+        return -EINVAL;
+    }
+    *out_tex = NULL;
+
+    rkm_texture_t *t = (rkm_texture_t *)calloc(1, sizeof(rkm_texture_t));
+    if (!t) {
+        snprintf_err(err_buf, err_buf_len, "rkm_texture_create_rgba: OOM");
+        return -ENOMEM;
+    }
+    t->ctx = ctx;
+    t->target = RKM_GL_TEXTURE_2D;
+    t->width = w;
+    t->height = h;
+    t->egl_image = NULL;
+
+    glGenTextures(1, &t->tex);
+    glBindTexture(RKM_GL_TEXTURE_2D, t->tex);
+    set_tex_params(RKM_GL_TEXTURE_2D);
+    glTexImage2D(RKM_GL_TEXTURE_2D, 0, RKM_GL_RGBA8, w, h, 0,
+                 RKM_GL_RGBA, RKM_GL_UNSIGNED_BYTE, NULL);
+    GLenum err = glGetError();
+    if (err != RKM_GL_NO_ERROR) {
+        set_gl_err(err_buf, err_buf_len, "glTexImage2D (RGBA)");
+        glDeleteTextures(1, &t->tex);
+        free(t);
+        return -1;
+    }
+
+    *out_tex = t;
+    return 0;
+}
+
+int rkm_texture_upload_rgba(rkm_texture_t *t,
+                            const void *pixels, int pitch) {
+    if (!t || !pixels) return -EINVAL;
+    glBindTexture(RKM_GL_TEXTURE_2D, t->tex);
+    glPixelStorei(RKM_GL_UNPACK_ALIGNMENT, 1);
+    if (pitch > 0 && pitch != t->width * 4) {
+        const unsigned char *src = (const unsigned char *)pixels;
+        for (int row = 0; row < t->height; row++) {
+            glTexSubImage2D(RKM_GL_TEXTURE_2D, 0, 0, row,
+                            t->width, 1, RKM_GL_RGBA,
+                            RKM_GL_UNSIGNED_BYTE, src + (size_t)row * (size_t)pitch);
+        }
+    } else {
+        glTexSubImage2D(RKM_GL_TEXTURE_2D, 0, 0, 0, t->width, t->height,
+                        RKM_GL_RGBA, RKM_GL_UNSIGNED_BYTE, pixels);
+    }
+    return 0;
+}
+
+/* Enable / disable alpha blending on the current context.
+ *
+ * Blend equation is the standard "over" with the source alpha:
+ *   dst.rgb = src.rgb * src.a + dst.rgb * (1 - src.a)
+ *   dst.a   = src.a + dst.a * (1 - src.a)
+ *
+ * The context is created with GL_BLEND disabled, so a caller that wants a
+ * feathered overlay must opt in per draw call and opt out again. */
+int rkm_set_blend(rkm_ctx_t *ctx, int enable) {
+    if (!ctx) return -EINVAL;
+    if (enable) {
+        glEnable(RKM_GL_BLEND);
+        glBlendFuncSeparate(RKM_GL_SRC_ALPHA, RKM_GL_ONE_MINUS_SRC_ALPHA,
+                            RKM_GL_ONE, RKM_GL_ONE_MINUS_SRC_ALPHA);
+    } else {
+        glDisable(RKM_GL_BLEND);
     }
     return 0;
 }

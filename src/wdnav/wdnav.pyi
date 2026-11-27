@@ -177,9 +177,11 @@ class SurfaceComposer:
         h: int,
         *,
         egl_display: Optional[int] = ...,
+        min_interval: float = ...,
     ) -> None: ...
     w: int
     h: int
+    min_interval: float
     def create_surface(
         self,
         x: int,
@@ -189,8 +191,17 @@ class SurfaceComposer:
         *,
         zpos: int = ...,
         fmt: str = ...,
+        src_w: Optional[int] = ...,
+        src_h: Optional[int] = ...,
+        filter: str = ...,
+        edge_gain: float = ...,
+        edge_alpha: float = ...,
+        sat: float = ...,
+        sharpen: float = ...,
+        sharpen_threshold: float = ...,
     ) -> "Surface": ...
     def read(self, *, timeout: Optional[float] = ...) -> np.ndarray: ...
+    def flush(self, *, timeout: Optional[float] = ...) -> None: ...
     def close(self) -> None: ...
     def __enter__(self) -> "SurfaceComposer": ...
     def __exit__(self, *exc) -> None: ...
@@ -218,6 +229,14 @@ class Surface:
     h: int
     zpos: int
     fmt: str
+    src_w: int
+    src_h: int
+    filter: str
+    edge_gain: float
+    edge_alpha: float
+    sat: float
+    sharpen: float
+    sharpen_threshold: float
     def post_fd(
         self, fd: int, pts: int = ..., *, stride: Optional[int] = ...,
     ) -> None: ...

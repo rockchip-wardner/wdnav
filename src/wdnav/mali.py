@@ -193,6 +193,17 @@ _lib.rkm_texture_create_rgb.restype = c_int
 _lib.rkm_texture_upload_rgb.argtypes = [c_void_p, c_void_p, c_int]
 _lib.rkm_texture_upload_rgb.restype = c_int
 
+_lib.rkm_texture_create_rgba.argtypes = [
+    c_void_p, c_int, c_int, POINTER(c_void_p), c_char_p, c_int,
+]
+_lib.rkm_texture_create_rgba.restype = c_int
+
+_lib.rkm_texture_upload_rgba.argtypes = [c_void_p, c_void_p, c_int]
+_lib.rkm_texture_upload_rgba.restype = c_int
+
+_lib.rkm_set_blend.argtypes = [c_void_p, c_int]
+_lib.rkm_set_blend.restype = c_int
+
 _lib.rkm_texture_destroy.argtypes = [c_void_p]
 _lib.rkm_texture_destroy.restype = None
 
@@ -408,6 +419,23 @@ class MaliContext(_OwnedHandle):
         with _mali_lock:
             _check(_lib.rkm_ctx_release(self.handle), "rkm_ctx_release")
 
+    def set_blend(self, enable: bool) -> None:
+        """Turn alpha blending on / off for subsequent draws.
+
+        The blend equation is the standard "over":
+
+            dst.rgb = src.rgb * src.a + dst.rgb * (1 - src.a)
+
+        The context starts with blending **disabled**; a caller that
+        wants a feathered overlay enables it around the draw and disables
+        it again afterwards.
+        """
+        with _mali_lock:
+            _check(
+                _lib.rkm_set_blend(self.handle, 1 if enable else 0),
+                "rkm_set_blend",
+            )
+
 
 class MaliTarget(_OwnedHandle):
     """Offscreen render target backed by one or two DMA-BUF fds.
@@ -618,6 +646,37 @@ class MaliTexture(_OwnedHandle):
             _check(
                 _lib.rkm_texture_upload_rgb(self.handle, ptr, c_int(pitch)),
                 "rkm_texture_upload_rgb",
+            )
+
+    @classmethod
+    def rgba(cls, ctx: MaliContext, width: int, height: int) -> "MaliTexture":
+        """Create an empty GL_TEXTURE_2D / GL_RGBA8 texture.
+
+        The alpha channel is what makes a *feathered* overlay possible:
+        upload BGRA pixels with :meth:`upload_rgba`, enable blending via
+        :meth:`MaliContext.set_blend` and the destination gets
+        ``src.rgb * src.a + dst.rgb * (1 - src.a)``.
+        """
+        h = c_void_p(0)
+        err = _make_err_buf()
+        with _mali_lock:
+            ret = _lib.rkm_texture_create_rgba(
+                ctx.handle, c_int(width), c_int(height),
+                ctypes.byref(h), err, c_int(_ERR_BUF_SIZE),
+            )
+        _check(ret, "rkm_texture_create_rgba", err)
+        return cls._wrap(h)
+
+    def upload_rgba(self, pixels, pitch: int = 0) -> None:
+        """Upload a packed (or row-pitched) RGBA8 ndarray / buffer."""
+        if hasattr(pixels, "ctypes"):
+            ptr = pixels.ctypes.data_as(c_void_p)
+        else:
+            ptr = c_void_p(int(pixels))
+        with _mali_lock:
+            _check(
+                _lib.rkm_texture_upload_rgba(self.handle, ptr, c_int(pitch)),
+                "rkm_texture_upload_rgba",
             )
 
 

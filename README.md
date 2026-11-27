@@ -112,7 +112,73 @@ out.write(frame0)  # Zero-copy: takes a dmabuffer struct; pixel format is declar
 
 ### Compositing
 
-(TBD)
+`SurfaceComposer` is an **offscreen** (OpenGL ES) compositor — it renders into an
+FBO and reads the result back from a DMA-BUF into numpy. It needs **no display
+framework** (no X11, no Wayland, no window system).
+
+```python
+import numpy as np, wdnav
+
+comp = wdnav.SurfaceComposer(640, 480, min_interval=0.0)
+bg = comp.create_surface(0, 0, 640, 480, zpos=0, fmt="BGR888")
+bg.latest_ndarray[:] = bgr_frame          # (480, 640, 3) BGR
+bg.post()
+comp.flush(timeout=5)                     # wait for that composite cycle
+frame = comp.read(timeout=5)              # (480, 640, 3) BGR
+comp.close()
+```
+
+**Formats** (decides the CPU buffer's channel count):
+
+| fmt | buffer shape | notes |
+| --- | --- | --- |
+| `"NV12"` | — | hardware-decoded DMA-BUF passthrough (`post_fd`), zero copy |
+| `"BGR888"` | `(h, w, 3)` | CPU BGR buffer, opaque |
+| `"BGRA888"` | `(h, w, 4)` | 4th channel is alpha — **feathered overlay** when blended |
+
+**Scaled blit**: when the source size differs from the target rect, the GPU
+scales the texture into the target rect (the CPU only uploads the small image,
+so no full-size resample).
+
+```python
+fg = comp.create_surface(100, 60, 200, 150, zpos=1, fmt="BGRA888",
+                         src_w=64, src_h=48, filter="catmull")
+fg.latest_ndarray[:, :, 0:3] = small_bgr  # (48, 64, 3)
+fg.latest_ndarray[:, :, 3] = alpha_u8      # (48, 64), 255 = use the foreground
+fg.post()
+```
+
+* `filter="bilinear"` — GL_LINEAR (default)
+* `filter="catmull"` — 16-tap Catmull-Rom reconstruction, sharper when upscaling
+
+**Edge-adaptive feathering** (`edge_gain` / `edge_alpha`): when the texture and
+the background come from different footage, the texture's own silhouette
+(hair / jaw / collar) is offset from the background's, leaving a bright seam
+line at the texture border. The shader modulates alpha by the texture's local
+gradient so the background shows through at strong edges inside the feather
+band. `edge_gain` = gradient gain (1/threshold, 0 = off), `edge_alpha` = strength.
+
+**Texture enhancement** (`sat` / `sharpen` / `sharpen_threshold`): generated
+textures are typically washed out and soft. The shader can push both back:
+`sat` = saturation multiplier (1.0 = unchanged), `sharpen` = contrast-adaptive
+sharpening strength (0 = off), `sharpen_threshold` = soft threshold for the
+sharpening (0~1 luma scale, lower = sharper).
+
+The sharpening is a wide-domain unsharp mask (pixel minus the 4×4 neighbourhood
+mean, taken from the texels the Catmull-Rom loop already fetched — no extra
+texture samples), gated by the local luma range. The result is clamped to the
+neighbourhood min/max, so it never overshoots and never rings. The whole
+enhancement fades out towards the alpha feather, otherwise the enhanced colour
+would leave a visible step at the mask border.
+
+⚠️ **Readback hits device memory** (Mali's DMA-BUF mapping is uncached,
+measured ~280 MB/s) — the bigger the canvas, the more expensive the readback.
+Composite only the region that actually changes.
+
+⚠️ **Single-producer synchronous blits** need `min_interval=0.0` **and**
+`flush()`: the default 30 Hz cap exists to align multiple producers, and
+without a flush the worker can complete a cycle between two `post()` calls, so
+the frame you read back is missing a layer.
 
 ### More examples
 
