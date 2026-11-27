@@ -1232,20 +1232,78 @@ MppDecoder._RawRef = _RawFrameRef  # type: ignore[attr-defined]
 # ---------------------------------------------------------------------------
 
 
+def _avcc_to_annexb_strict(data: bytes) -> Optional[bytes]:
+    """Strictly parse ``data`` as AVCC and return Annex B, or ``None``.
+
+    ``None`` means "this sample is **not** AVCC (or it is malformed)" —
+    the caller then gets to try the Annex-B interpretation.
+
+    The criterion is "does the length-prefix walk consume the buffer
+    **exactly**?" — that is the only reliable way to tell the two
+    formats apart from the bytes alone (see :func:`avcc_to_annexb`).
+    """
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i + 4 <= n:
+        nal_len = int.from_bytes(data[i : i + 4], "big")
+        i += 4
+        if nal_len <= 0 or i + nal_len > n:
+            return None
+        if not out and nal_len == 1 and data[:4] == b"\x00\x00\x00\x01":
+            # A 4-byte start code read as a length prefix is "1" — and a
+            # 1-byte NAL unit never carries a real slice. Treat the
+            # buffer as Annex-B instead of mangling it.
+            return None
+        out.extend(b"\x00\x00\x00\x01")
+        out.extend(data[i : i + nal_len])
+        i += nal_len
+    if i != n:
+        return None
+    return bytes(out)
+
+
 def avcc_to_annexb(data: bytes) -> bytes:
     """Convert a 4-byte-length-prefixed H.264/HEVC sample to Annex B.
 
     MP4 stores H.264/HEVC samples in "AVCC" / "HVCC" format — a sequence
     of NAL units, each prefixed with a big-endian 4-byte length. MPP's
     ``split_parse`` looks for the classic ``00 00 00 01`` start code,
-    so we have to translate. Returns ``data`` unchanged when it
-    already starts with a start code.
+    so we have to translate.
+
+    ⚠️ **The criterion is "does the strict length-prefix walk consume the
+    buffer exactly?" — NOT "do the first bytes look like a start code?"**
+
+    The old implementation checked the first three/four bytes for a start
+    code and returned the buffer unchanged when they matched. That is
+    **wrong for MP4 samples**: an AVCC *length prefix* is frequently
+    ``00 00 01 xx`` (a length of ``0x000001xx`` — 256..511 bytes, very
+    common), which looks exactly like a 3-byte Annex-B start code. The
+    buffer was then handed to the decoder **unconverted** ⇒ NAL boundaries
+    shifted ⇒ MPP decoded only the first few frames and then stalled.
+
+    Measured on an RK3588 board (2026-11-26) with a 73-frame MP4:
+    the old code decoded **5 frames**; the strict parser decodes **71**.
+
+    ⇒ The order is now: (1) try the strict AVCC parse, (2) if that
+    fails, treat the buffer as Annex-B (it starts with a real start
+    code), (3) otherwise fall back to a best-effort conversion.
     """
+    if not data:
+        return data
+
+    # ① Strict AVCC parse — the buffer must be consumed exactly.
+    strict = _avcc_to_annexb_strict(data)
+    if strict is not None:
+        return strict
+
+    # ② Not AVCC — it may already be Annex-B (a real start code).
     if len(data) >= 4 and data[:4] == b"\x00\x00\x00\x01":
         return data
     if len(data) >= 3 and data[:3] == b"\x00\x00\x01":
         return data
 
+    # ③ Unrecognised — best effort: convert what parses, keep the rest.
     out = bytearray()
     i = 0
     n = len(data)
